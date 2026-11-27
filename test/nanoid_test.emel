@@ -1,0 +1,359 @@
+# Tests of the public API. The cases follow the test suite of ai/nanoid, plus the checks
+# of the alphabet and length that this port adds.
+
+import Lib.{DEFAULT_SIZE, InvalidAlphabet, InvalidSize, URL_ALPHABET}
+import Std.Map.{Map}
+import Std.Random.{Random, SystemRandom}
+import Std.State.{State}
+import Support.{FixedInts, Xorshift}
+
+const URL_CHARS: List[String] = Support.chars(URL_ALPHABET)
+
+# Runs `body` with FixedInts over `ints`, and returns its value and the unused ints.
+fn with_ints[A](ints: List[Int], body: fn() -> A uses { Random }) -> (A, List[Int]) {
+  State.run(ints, || with FixedInts { body() })
+}
+
+fn with_seed[A](seed: Int, body: fn() -> A uses { Random }) -> A {
+  (value, _) = State.run(seed, || with Xorshift { body() })
+  value
+}
+
+fn ids_of(count: Int, make: fn() -> String uses { Random }) -> List[String] uses { Random } {
+  List.range(0, count) |> List.map(|_| make())
+}
+
+fn uses_only(id: String, chars: List[String]) -> Bool {
+  Support.chars(id) |> List.all(|c| List.any(chars, |a| a == c))
+}
+
+fn generator(alphabet: String, size: Int) -> Lib.Generator {
+  Lib.custom_alphabet(alphabet, size) escape {
+    _ -> panic("custom_alphabet rejected #{inspect(alphabet)}")
+  }
+}
+
+fn invalid_alphabet_reason(alphabet: String) -> String {
+  Lib.custom_alphabet(alphabet, 10) |> Lib.alphabet escape {
+    InvalidAlphabet(reason:) -> reason
+    InvalidSize(_)           -> "InvalidSize"
+  }
+}
+
+# ---- URL_ALPHABET ----
+
+@test
+fn url_alphabet_has_64_distinct_characters() {
+  assert List.length(URL_CHARS) == 64
+  assert Support.all_distinct(URL_CHARS)
+}
+
+@test
+fn url_alphabet_is_exactly_the_url_safe_set() {
+  lower = Support.chars("abcdefghijklmnopqrstuvwxyz")
+  upper = Support.chars("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+  digits = Support.chars("0123456789")
+  expected = List.flatten([lower, upper, digits, ["_", "-"]])
+  assert List.sort(URL_CHARS) == List.sort(expected)
+}
+
+@test
+fn url_alphabet_keeps_the_order_of_nanoid() {
+  assert URL_ALPHABET == "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict"
+}
+
+@test
+fn default_size_is_21() {
+  assert DEFAULT_SIZE == 21
+}
+
+# ---- nanoid ----
+
+@test
+fn nanoid_has_the_default_size() {
+  with SystemRandom {
+    ids_of(100, Lib.nanoid) |> List.each(|id| assert Support.length(id) == 21)
+  }
+}
+
+@test
+fn nanoid_uses_only_url_characters() {
+  with SystemRandom {
+    ids_of(100, Lib.nanoid) |> List.each(|id| assert uses_only(id, URL_CHARS))
+  }
+}
+
+@test
+fn nanoid_has_no_collisions() {
+  with SystemRandom {
+    assert Support.all_distinct(ids_of(10000, Lib.nanoid))
+  }
+}
+
+@test
+fn nanoid_maps_bytes_to_characters_in_order() {
+  ints = Support.words(List.range(0, 24))
+  (id, rest) = with_ints(ints, Lib.nanoid)
+  assert id == "useandom-26T198340PX7"
+  assert rest == []
+}
+
+@test
+fn nanoid_reads_the_low_byte_first() {
+  (id, _) = with_ints([Support.word(1, 2, 3, 4), 0, 0, 0, 0, 0], Lib.nanoid)
+  assert String.starts_with(id, "sean")
+}
+
+@test
+fn nanoid_ignores_the_two_high_bits_of_each_byte() {
+  # 0xC5 & 63 == 5 ("d"), 0xFF & 63 == 63 ("t"), 0x40 and 0x80 mask to 0 ("u")
+  (id, _) = with_ints([Support.word(0xC5, 0xFF, 0x40, 0x80), 0, 0, 0, 0, 0], Lib.nanoid)
+  assert String.starts_with(id, "dtuu")
+}
+
+@test
+fn nanoid_draws_six_ints_for_21_characters() {
+  (_, rest) = with_ints([0, 0, 0, 0, 0, 0, 7], Lib.nanoid)
+  assert rest == [7]
+}
+
+@test
+fn nanoid_accepts_negative_ints() {
+  (id, _) = with_ints([-1, -1, -1, -1, -1, -1], Lib.nanoid)
+  assert id == "ttttttttttttttttttttt"
+}
+
+@test
+fn nanoid_has_a_flat_distribution() {
+  ids = with_seed(1234567891, || ids_of(2000, Lib.nanoid))
+  counts = Support.char_counts(ids)
+  assert Map.size(counts) == 64
+  assert Support.counts_within(counts, 2000.0 * 21.0 / 64.0, 0.15)
+}
+
+@test
+fn nanoid_with_system_random_has_a_flat_distribution() {
+  ids = with SystemRandom { ids_of(2000, Lib.nanoid) }
+  counts = Support.char_counts(ids)
+  assert Map.size(counts) == 64
+  assert Support.counts_within(counts, 2000.0 * 21.0 / 64.0, 0.25)
+}
+
+# ---- sized ----
+
+@test
+fn sized_makes_ids_of_the_given_length() {
+  with SystemRandom {
+    [1, 2, 10, 21, 64, 100, 1000]
+      |> List.each(|n| {
+        id = Lib.sized(n)
+        assert Support.length(id) == n
+        assert uses_only(id, URL_CHARS)
+      })
+  }
+}
+
+@test
+fn sized_zero_is_empty_and_draws_nothing() {
+  (id, rest) = with_ints([], || Lib.sized(0))
+  assert id == ""
+  assert rest == []
+}
+
+@test
+fn sized_draws_only_what_it_needs() {
+  (id, rest) = with_ints([Support.word(0, 1, 2, 3), Support.word(4, 0, 0, 0), 9], || Lib.sized(5))
+  assert id == "usean"
+  assert rest == [9]
+}
+
+@test
+fn sized_rejects_a_negative_length() {
+  result = with SystemRandom {
+    Lib.sized(-1) escape { InvalidSize(size:) -> "invalid #{Int.to_string(size)}" }
+  }
+  assert result == "invalid -1"
+}
+
+# ---- custom_alphabet ----
+
+@test
+fn custom_alphabet_uses_only_its_characters() {
+  g = generator("abc", 50)
+  with SystemRandom {
+    ids_of(100, || Lib.generate(g))
+      |> List.each(|id| {
+        assert Support.length(id) == 50
+        assert uses_only(id, ["a", "b", "c"])
+      })
+  }
+}
+
+@test
+fn custom_alphabet_rejects_bytes_outside_the_alphabet() {
+  # "abc" has mask 3, so the masked value 3 is skipped
+  g = generator("abc", 4)
+  (id, rest) = with_ints([Support.word(3, 0, 3, 1), Support.word(3, 3, 2, 0)], || Lib.generate(g))
+  assert id == "abca"
+  assert rest == []
+}
+
+@test
+fn custom_alphabet_keeps_drawing_until_the_id_is_full() {
+  g = generator("ab", 3)
+  # mask 1: every byte is accepted, so 3 characters need one int
+  (id, rest) = with_ints([Support.word(1, 0, 1, 1), 5], || Lib.generate(g))
+  assert id == "bab"
+  assert rest == [5]
+
+  h = generator("0123456789", 2)
+  # mask 15: 10 to 15 are skipped
+  (digits, left) = with_ints(
+    [Support.word(10, 11, 12, 15), Support.word(13, 14, 7, 9)],
+    || Lib.generate(h),
+  )
+  assert digits == "79"
+  assert left == []
+}
+
+@test
+fn custom_alphabet_masks_each_byte() {
+  g = generator("0123456789abcdef", 4)
+  (id, _) = with_ints([Support.word(0xF0, 0x1F, 0xAB, 0x34)], || Lib.generate(g))
+  assert id == "0fb4"
+}
+
+@test
+fn custom_alphabet_of_one_character() {
+  g = generator("x", 5)
+  with SystemRandom {
+    assert Lib.generate(g) == "xxxxx"
+  }
+}
+
+@test
+fn custom_alphabet_takes_non_ascii_characters() {
+  g = generator("あいう👍", 4)
+  # 4 characters, mask 3: every masked value is a character
+  (id, _) = with_ints([Support.word(3, 2, 1, 0)], || Lib.generate(g))
+  assert id == "👍ういあ"
+  assert Support.length(id) == 4
+}
+
+@test
+fn custom_alphabet_counts_code_points_not_grapheme_clusters() {
+  # a thumb (U+1F44D) and a skin tone modifier (U+1F3FD) are two characters
+  g = generator("👍🏽", 3)
+  assert Lib.alphabet(g) == "\u{1F44D}\u{1F3FD}"
+  (id, _) = with_ints([Support.word(1, 0, 1, 0)], || Lib.generate(g))
+  assert id == "\u{1F3FD}\u{1F44D}\u{1F3FD}"
+}
+
+@test
+fn custom_alphabet_of_256_characters_reaches_every_character() {
+  chars = List.range(0x100, 0x200) |> List.filter_map(String.from_code_point)
+  alphabet = List.join(chars, "")
+  g = generator(alphabet, 256)
+  (id, rest) = with_ints(Support.words(List.range(0, 256)), || Lib.generate(g))
+  assert id == alphabet
+  assert rest == []
+}
+
+@test
+fn custom_alphabet_has_a_flat_distribution() {
+  g = generator("0123456789", 21)
+  ids = with_seed(88172645, || ids_of(2000, || Lib.generate(g)))
+  counts = Support.char_counts(ids)
+  assert Map.size(counts) == 10
+  assert Support.counts_within(counts, 2000.0 * 21.0 / 10.0, 0.1)
+}
+
+@test
+fn custom_alphabet_rejects_an_empty_alphabet() {
+  assert invalid_alphabet_reason("") == "the alphabet is empty"
+}
+
+@test
+fn custom_alphabet_rejects_more_than_256_characters() {
+  alphabet = List.range(0x100, 0x201) |> List.filter_map(String.from_code_point) |> List.join("")
+  assert invalid_alphabet_reason(alphabet) == "the alphabet has 257 characters, more than 256"
+}
+
+@test
+fn custom_alphabet_rejects_a_repeated_character() {
+  assert invalid_alphabet_reason("abcb") == "the alphabet repeats \"b\""
+}
+
+@test
+fn custom_alphabet_rejects_a_negative_length() {
+  result = Lib.custom_alphabet("abc", -3) |> Lib.size escape {
+    InvalidSize(size:) -> size
+    InvalidAlphabet(_) -> 0
+  }
+  assert result == -3
+}
+
+@test
+fn custom_alphabet_of_length_zero_is_empty() {
+  g = generator("abc", 0)
+  (id, rest) = with_ints([], || Lib.generate(g))
+  assert id == ""
+  assert rest == []
+}
+
+# ---- Generator ----
+
+@test
+fn generator_reports_its_alphabet_and_size() {
+  g = generator("abc", 7)
+  assert Lib.alphabet(g) == "abc"
+  assert Lib.size(g) == 7
+}
+
+@test
+fn with_size_changes_only_the_length() {
+  g = generator("abc", 7)
+  h = Lib.with_size(g, 3) escape { _ -> panic("with_size rejected 3") }
+  assert Lib.alphabet(h) == "abc"
+  assert Lib.size(h) == 3
+  assert Lib.size(g) == 7
+  with SystemRandom {
+    assert Support.length(Lib.generate(h)) == 3
+  }
+}
+
+@test
+fn with_size_rejects_a_negative_length() {
+  g = generator("abc", 7)
+  result = Lib.with_size(g, -1) |> Lib.size escape { InvalidSize(size:) -> size }
+  assert result == -1
+}
+
+# ---- random_bytes ----
+
+@test
+fn random_bytes_splits_each_int_into_four_bytes() {
+  (bytes, rest) = with_ints(
+    [Support.word(1, 2, 3, 4), Support.word(250, 251, 252, 253)],
+    || Lib.random_bytes(6),
+  )
+  assert bytes == [1, 2, 3, 4, 250, 251]
+  assert rest == []
+}
+
+@test
+fn random_bytes_are_between_0_and_255() {
+  with SystemRandom {
+    bytes = Lib.random_bytes(1000)
+    assert List.length(bytes) == 1000
+    assert List.all(bytes, |b| b >= 0 && b <= 255)
+  }
+}
+
+@test
+fn random_bytes_of_a_non_positive_count_is_empty() {
+  (bytes, _) = with_ints([], || Lib.random_bytes(0))
+  assert bytes == []
+  (negative, _) = with_ints([], || Lib.random_bytes(-5))
+  assert negative == []
+}

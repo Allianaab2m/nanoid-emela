@@ -1,0 +1,14 @@
+# Prints a few IDs: `emela run`.
+import Lib
+import Std.Console.{Console, SystemConsole}
+import Std.Random.{SystemRandom}
+
+fn main() {
+  with SystemConsole, SystemRandom {
+    console <- Console
+    console.print_line(Lib.nanoid())
+    console.print_line(Lib.sized(10))
+    hex = Lib.custom_alphabet("0123456789abcdef", 16)
+    console.print_line(Lib.generate(hex))
+  }
+}

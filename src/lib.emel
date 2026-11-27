@@ -1,0 +1,188 @@
+# A tiny, secure, URL-friendly unique string ID generator (a port of ai/nanoid).
+#
+# ```emela
+# import Nanoid
+# import Std.Random.{SystemRandom}
+#
+# with SystemRandom {
+#   id = Nanoid.nanoid()                         # "V1StGXR8_Z5jdHi6B-myT"
+#   short = Nanoid.sized(10)                     # "IRFa-VaY2b"
+#   hex = Nanoid.custom_alphabet("0123456789abcdef", 16)
+#   Nanoid.generate(hex)                         # "4f90d13a42f2e1b7"
+# }
+# ```
+#
+# Randomness comes from the `Random` effect, so the entry chooses the source.
+# `SystemRandom` of `Std.Random` is cryptographically secure. Tests can swap in a
+# deterministic handler.
+
+import Std.Array.{Array}
+import Std.Random.{Random}
+
+## The 64 URL-safe characters (`A-Za-z0-9_-`), in the same order as nanoid.
+pub const URL_ALPHABET: String = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict"
+
+## The length of an ID from `nanoid()`. 21 characters of `URL_ALPHABET` hold 126 bits,
+## about the same collision probability as UUID v4.
+pub const DEFAULT_SIZE: Int = 21
+
+## The largest alphabet a generator accepts. Each character is chosen from one random byte.
+pub const MAX_ALPHABET_SIZE: Int = 256
+
+## A negative ID length.
+pub error InvalidSize(size: Int) derive Show
+
+## An alphabet that cannot produce uniform IDs: empty, more than 256 characters, or with a
+## repeated character. `reason` says which.
+pub error InvalidAlphabet(reason: String) derive Show
+
+## An alphabet and a length, checked once by `custom_alphabet`.
+pub opaque type Generator(chars: Array[String], id_size: Int, mask: Int)
+
+const URL_GENERATOR: Generator = Generator(
+  chars: Array.from_list(scalars(URL_ALPHABET)),
+  id_size: DEFAULT_SIZE,
+  mask: 63,
+)
+
+## An ID of `DEFAULT_SIZE` characters from `URL_ALPHABET`.
+pub fn nanoid() -> String uses { Random } {
+  generate(URL_GENERATOR)
+}
+
+## An ID of `size` characters from `URL_ALPHABET`. `size` 0 gives `""`.
+pub fn sized(size: Int) -> String fails InvalidSize uses { Random } {
+  if size < 0 { fail InvalidSize(size:) }
+  generate(Generator(id_size: size, ..URL_GENERATOR))
+}
+
+## A generator of IDs of `size` characters from `alphabet`. A character is one Unicode scalar
+## value (code point), so `"あいう"` is an alphabet of three, and `"👍🏽"` (a thumb and a skin tone
+## modifier) is an alphabet of two.
+pub fn custom_alphabet(alphabet: String, size: Int) -> Generator
+  fails InvalidAlphabet | InvalidSize {
+  if size < 0 { fail InvalidSize(size:) }
+  chars = scalars(alphabet)
+  count = List.length(chars)
+  if count == 0 { fail InvalidAlphabet(reason: "the alphabet is empty") }
+  if count > MAX_ALPHABET_SIZE {
+    fail InvalidAlphabet(
+      reason: "the alphabet has #{Int.to_string(count)} characters, more than 256",
+    )
+  }
+  repeated_char(List.sort(chars)) match {
+    Some(c) -> fail InvalidAlphabet(reason: "the alphabet repeats #{inspect(c)}")
+    None    -> ()
+  }
+  Generator(chars: Array.from_list(chars), id_size: size, mask: mask_for(count))
+}
+
+## The same generator with another length.
+pub fn with_size(g: Generator, size: Int) -> Generator fails InvalidSize {
+  if size < 0 { fail InvalidSize(size:) }
+  Generator(id_size: size, ..g)
+}
+
+## A new ID from the generator.
+pub fn generate(g: Generator) -> String uses { Random } {
+  pick(g, g.id_size, 0, 0, []) |> List.reverse |> List.join("")
+}
+
+## The characters of the generator's alphabet, as a string.
+pub fn alphabet(g: Generator) -> String {
+  g.chars |> Array.to_list |> List.join("")
+}
+
+## The length of the IDs the generator makes.
+pub fn size(g: Generator) -> Int {
+  g.id_size
+}
+
+## `count` uniform random bytes (0 to 255). Empty if `count` is not positive.
+pub fn random_bytes(count: Int) -> List[Int] uses { Random } {
+  collect_bytes(count, 0, 0, [])
+}
+
+# One string per code point. Not `String.chars`: grapheme clusters are not supported on the
+# native target, and nanoid itself indexes code units, not clusters.
+fn scalars(s: String) -> List[String] {
+  String.code_points(s) |> List.filter_map(String.from_code_point)
+}
+
+# The smallest 2^k - 1 that covers every index of an alphabet of `count` characters (k >= 1),
+# the same as nanoid's `(2 << (31 - Math.clz32((count - 1) | 1))) - 1`.
+fn mask_for(count: Int) -> Int {
+  grow_mask(1, count - 1)
+}
+
+fn grow_mask(mask: Int, max_index: Int) -> Int {
+  if mask >= max_index { mask } else { grow_mask(mask * 2 + 1, max_index) }
+}
+
+fn repeated_char(sorted: List[String]) -> Option[String] {
+  sorted match {
+    [a, b, ..rest] -> if a == b { Some(a) } else { repeated_char([b, ..rest]) }
+    _              -> None
+  }
+}
+
+# Draws bytes one at a time; `word` holds the unused bytes of the last `Random.int()` and
+# `left` how many remain. A byte whose masked value is outside the alphabet is rejected, so
+# every character has the same probability.
+fn pick(g: Generator, remaining: Int, word: Int, left: Int, acc: List[String]) -> List[String]
+  uses { Random } {
+  if remaining <= 0 {
+    acc
+  } else if left == 0 {
+    pick(g, remaining, draw(), 4, acc)
+  } else {
+    index = Int.bit_and(word, g.mask)
+    next = Int.shift_right_unsigned(word, 8)
+    Array.get(g.chars, index) match {
+      Some(c) -> pick(g, remaining - 1, next, left - 1, [c, ..acc])
+      None    -> pick(g, remaining, next, left - 1, acc)
+    }
+  }
+}
+
+fn collect_bytes(remaining: Int, word: Int, left: Int, acc: List[Int]) -> List[Int]
+  uses { Random } {
+  if remaining <= 0 {
+    List.reverse(acc)
+  } else if left == 0 {
+    collect_bytes(remaining, draw(), 4, acc)
+  } else {
+    byte = Int.bit_and(word, 255)
+    collect_bytes(remaining - 1, Int.shift_right_unsigned(word, 8), left - 1, [byte, ..acc])
+  }
+}
+
+fn draw() -> Int uses { Random } {
+  random <- Random
+  random.int()
+}
+
+@test
+fn mask_matches_nanoid() {
+  assert mask_for(1) == 1
+  assert mask_for(2) == 1
+  assert mask_for(3) == 3
+  assert mask_for(4) == 3
+  assert mask_for(5) == 7
+  assert mask_for(10) == 15
+  assert mask_for(16) == 15
+  assert mask_for(17) == 31
+  assert mask_for(64) == 63
+  assert mask_for(65) == 127
+  assert mask_for(128) == 127
+  assert mask_for(129) == 255
+  assert mask_for(256) == 255
+}
+
+@test
+fn repeated_char_finds_neighbours() {
+  assert repeated_char([]) == None
+  assert repeated_char(["a"]) == None
+  assert repeated_char(["a", "b", "c"]) == None
+  assert repeated_char(["a", "b", "b", "c"]) == Some("b")
+}

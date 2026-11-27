@@ -1,0 +1,98 @@
+# Deterministic Random handlers and helpers for the tests.
+
+import Std.Map.{Map}
+import Std.Random.{Random}
+import Std.State.{State}
+
+## Returns the ints in `State[List[Int]]` in order. A defect when they run out, so a test
+## also checks how many ints the generator drew.
+pub handler FixedInts: Random {
+  fn int() {
+    st <- State[List[Int]]
+    st.get() match {
+      [n, ..rest] -> {
+        st.set(rest)
+        n
+      }
+      [] -> panic("FixedInts ran out of ints")
+    }
+  }
+  fn float() { panic("FixedInts does not give floats") }
+}
+
+## xorshift32 over `State[Int]` (the seed MUST NOT be 0). Reproducible, and uniform enough
+## to check the distribution of characters.
+pub handler Xorshift: Random {
+  fn int() {
+    st <- State[Int]
+    x1 = Int.bit_xor(st.get(), Int.shift_left(st.get(), 13))
+    x2 = Int.bit_xor(x1, Int.shift_right_unsigned(x1, 17))
+    x3 = Int.bit_xor(x2, Int.shift_left(x2, 5))
+    st.set(x3)
+    x3
+  }
+  fn float() { panic("Xorshift does not give floats") }
+}
+
+## Packs four bytes into one int, the first byte in the low 8 bits (the order the generator
+## reads them).
+pub fn word(b0: Int, b1: Int, b2: Int, b3: Int) -> Int {
+  Int.bit_or(
+    Int.bit_or(b0, Int.shift_left(b1, 8)),
+    Int.bit_or(Int.shift_left(b2, 16), Int.shift_left(b3, 24)),
+  )
+}
+
+## Packs bytes into ints, four at a time. The last int is padded with zeros.
+pub fn words(bytes: List[Int]) -> List[Int] {
+  pack(bytes, [])
+}
+
+fn pack(bytes: List[Int], acc: List[Int]) -> List[Int] {
+  bytes match {
+    []                   -> List.reverse(acc)
+    [a]                  -> List.reverse([word(a, 0, 0, 0), ..acc])
+    [a, b]               -> List.reverse([word(a, b, 0, 0), ..acc])
+    [a, b, c]            -> List.reverse([word(a, b, c, 0), ..acc])
+    [a, b, c, d, ..rest] -> pack(rest, [word(a, b, c, d), ..acc])
+  }
+}
+
+## How many times each character appears in `ids`.
+pub fn char_counts(ids: List[String]) -> Map[String, Int] {
+  ids
+    |> List.flat_map(chars)
+    |> List.fold(Map.empty(), |m, c| Map.update(m, c, |n| Some(Option.or(n, 0) + 1)))
+}
+
+## One string per code point (`String.chars` is not available on the native target).
+pub fn chars(s: String) -> List[String] {
+  String.code_points(s) |> List.filter_map(String.from_code_point)
+}
+
+## The number of code points.
+pub fn length(s: String) -> Int {
+  List.length(String.code_points(s))
+}
+
+## Whether the list has no repeated element.
+pub fn all_distinct(xs: List[String]) -> Bool {
+  no_neighbours_equal(List.sort(xs))
+}
+
+fn no_neighbours_equal(sorted: List[String]) -> Bool {
+  sorted match {
+    [a, b, ..rest] -> if a == b { False } else { no_neighbours_equal([b, ..rest]) }
+    _              -> True
+  }
+}
+
+## Whether every count is within `tolerance` (a fraction) of `expected`.
+pub fn counts_within(counts: Map[String, Int], expected: Float, tolerance: Float) -> Bool {
+  counts
+    |> Map.values
+    |> List.all(|n| {
+      diff = Float.abs(Float.from_int(n) - expected)
+      diff <= expected * tolerance
+    })
+}
