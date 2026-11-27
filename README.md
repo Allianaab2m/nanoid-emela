@@ -65,3 +65,7 @@ emela test                 # js
 emela test --target native
 emela test --target wasm
 ```
+
+## License
+
+MIT
